@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>顔トラッキング 3D窓</title>
+<style>
+/* VOICE: 実験装置っぽく静かに。IDEA: 画面が「箱の窓」になる。PICTURE: 奥行きのある部屋全面。
+   COLOUR: 夜の深い紺 + 白のグリッド + 1色のアクセント。TYPE: システムのゴシック。LAYOUT: 全画面 + 小さな操作パネル */
+html,body{margin:0;height:100%;background:#05070d;color:#e8ecf5;font:15px/1.5 system-ui,"Hiragino Sans","Noto Sans JP",sans-serif;overflow:hidden}
+canvas#c{display:block;width:100vw;height:100vh;height:100dvh;touch-action:none}
+#panel{position:fixed;left:max(16px,env(safe-area-inset-left));top:max(16px,env(safe-area-inset-top));max-width:320px;background:rgba(10,14,26,.82);border:1px solid #263049;border-radius:12px;padding:14px 16px;backdrop-filter:blur(6px)}
+#panel h1{font-size:17px;margin:0 0 6px}
+#panel p{margin:0 0 10px;color:#aab4c8;font-size:13px}
+button{font:inherit;background:#ff4f6d;color:#fff;border:0;border-radius:8px;padding:10px 14px;min-height:44px;cursor:pointer;margin:0 6px 6px 0}
+button.sub{background:#263049}
+button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+#status{font-size:12px;color:#7f8aa3}
+#cam{position:fixed;right:max(16px,env(safe-area-inset-right));bottom:max(16px,env(safe-area-inset-bottom));width:180px;border-radius:10px;border:1px solid #263049;transform:scaleX(-1);opacity:.85}
+#dot{position:fixed;right:max(16px,env(safe-area-inset-right));bottom:max(16px,env(safe-area-inset-bottom));width:180px;height:135px;pointer-events:none}
+.hide{display:none!important}
+#panel.mini p,#panel.mini h1{display:none}
+@media(max-width:600px){#panel{right:max(16px,env(safe-area-inset-right));max-width:none;padding:10px 12px}#panel p{font-size:12px}#cam,#dot{width:120px;height:auto}#dot{height:90px}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="panel">
+  <h1>顔トラッキング 3D窓</h1>
+  <p>カメラで顔の位置を取り、画面を「奥行きのある窓」として描きます。顔を左右上下に動かしたり近づいたりすると見え方が変わり、画面の外側に隠れたものが覗けます。片目をつぶると立体感が強くなります。</p>
+  <button id="start">カメラ開始</button><button id="calib" class="sub">中心を合わせる</button><button id="toggle" class="sub">映像を隠す</button>
+  <div id="status">カメラ未使用中はマウスや指のドラッグで視点を動かせます</div>
+</div>
+<video id="cam" playsinline muted class="hide"></video>
+<canvas id="dot" class="hide"></canvas>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+const $ = id => document.getElementById(id);
+const status = t => $('status').textContent = t;
+
+// ---------- 3D シーン ----------
+const renderer = new THREE.WebGLRenderer({canvas: $('c'), antialias: true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x05070d, 6, 14);
+const cam = new THREE.PerspectiveCamera();
+scene.add(new THREE.AmbientLight(0xffffff, 0.45));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4); sun.position.set(2, 3, 4); scene.add(sun);
+
+// 画面の半分の高さを1とした座標系。画面面は z=0、奥が -z
+let HW = 1, HH = 1;
+const DEPTH = 5;
+const room = new THREE.Group(); scene.add(room);
+
+function gridWall(w, h, color) {
+  const g = new THREE.Group();
+  const mat = new THREE.LineBasicMaterial({color, transparent: true, opacity: .55});
+  const n = 10, pts = [];
+  for (let i = 0; i <= n; i++) {
+    const x = -w/2 + w*i/n, y = -h/2 + h*i/n;
+    pts.push(x, -h/2, 0, x, h/2, 0, -w/2, y, 0, w/2, y, 0);
+  }
+  const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  g.add(new THREE.LineSegments(geo, mat));
+  const plane = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({color: 0x0b1020, roughness: 1}));
+  plane.position.z = -0.001; g.add(plane);
+  return g;
+}
+
+function label(text, color = '#ffffff', size = 0.5) {
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 128;
+  const x = cv.getContext('2d');
+  x.font = 'bold 64px system-ui, "Hiragino Sans", "Noto Sans JP", sans-serif';
+  x.fillStyle = color; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.fillText(text, 256, 64);
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(size*4, size), new THREE.MeshBasicMaterial({map: tex, transparent: true, depthWrite: false}));
+  return m;
+}
+
+const spinners = [];
+function buildRoom() {
+  room.clear(); spinners.length = 0;
+  // 部屋は画面より広い。はみ出た部分は顔を動かさないと見えない
+  const RW = HW * 2.2, RH = HH * 2.2;
+  const back = gridWall(RW*2, RH*2, 0x3a4a78); back.position.z = -DEPTH; room.add(back);
+  const floor = gridWall(RW*2, DEPTH, 0x3a4a78); floor.rotation.x = -Math.PI/2; floor.position.set(0, -RH, -DEPTH/2); room.add(floor);
+  const ceil = gridWall(RW*2, DEPTH, 0x3a4a78); ceil.rotation.x = Math.PI/2; ceil.position.set(0, RH, -DEPTH/2); room.add(ceil);
+  const left = gridWall(DEPTH, RH*2, 0x3a4a78); left.rotation.y = Math.PI/2; left.position.set(-RW, 0, -DEPTH/2); room.add(left);
+  const right = gridWall(DEPTH, RH*2, 0x3a4a78); right.rotation.y = -Math.PI/2; right.position.set(RW, 0, -DEPTH/2); room.add(right);
+
+  // 画面の縁を示す枠（z=0）
+  const frame = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.PlaneGeometry(HW*2-0.02, HH*2-0.02)), new THREE.LineBasicMaterial({color: 0xff4f6d}));
+  room.add(frame);
+
+  // 奥行き違いの的（ジョニー・リー風の棒付きターゲット）
+  const targets = [[-0.6, 0.3, -1.2], [0.7, -0.4, -2.4], [-0.2, -0.5, -3.6], [0.4, 0.55, 0.6], [-0.75, -0.2, 0.35]];
+  for (const [x, y, z] of targets) {
+    const t = new THREE.Group();
+    const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.03, 40), new THREE.MeshStandardMaterial({color: z > 0 ? 0xff4f6d : 0xf2f4fa, metalness: .2, roughness: .4}));
+    disc.rotation.x = Math.PI/2; t.add(disc);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.015, 8, 40), new THREE.MeshStandardMaterial({color: 0x101525}));
+    ring.position.z = 0.02; t.add(ring);
+    const stickLen = z + DEPTH;
+    const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, stickLen, 8), new THREE.MeshBasicMaterial({color: 0x8090b8}));
+    stick.rotation.x = Math.PI/2; stick.position.z = -stickLen/2; t.add(stick);
+    t.position.set(x*HW, y*HH, z); room.add(t);
+  }
+
+  // 中央の回転オブジェクト
+  const knot = new THREE.Mesh(new THREE.TorusKnotGeometry(0.28, 0.09, 160, 20), new THREE.MeshStandardMaterial({color: 0x5fd0ff, metalness: .5, roughness: .25}));
+  knot.position.set(0, 0, -1.8); room.add(knot); spinners.push(knot);
+
+  // 画面の外に隠したもの：覗き込まないと見えない
+  const hidden = [
+    ['左の秘密', '#ffd166', 0xffd166, -HW*1.75, 0, -2.2],
+    ['右の秘密', '#06d6a0', 0x06d6a0,  HW*1.75, 0, -2.2],
+    ['上の秘密', '#c77dff', 0xc77dff, 0,  HH*1.7, -2.2],
+    ['下の秘密', '#ff8fab', 0xff8fab, 0, -HH*1.7, -2.2],
+  ];
+  for (const [txt, css, col, x, y, z] of hidden) {
+    const box = new THREE.Mesh(new THREE.IcosahedronGeometry(0.32, 0), new THREE.MeshStandardMaterial({color: col, flatShading: true}));
+    box.position.set(x, y, z); room.add(box); spinners.push(box);
+    const l = label(txt, css, 0.28); l.position.set(x, y < 0 ? y + 0.55 : y - 0.55, z); room.add(l);
+  }
+
+  const hint = label('顔を動かして覗いてみて', '#aab4c8', 0.18);
+  hint.position.set(0, -HH*0.8, -DEPTH + 0.05); room.add(hint);
+}
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  const m = Math.min(w, h); HW = w / m; HH = h / m;   // 短い辺を基準に（縦画面のiPhone対策）
+  buildRoom();
+}
+addEventListener('resize', resize); resize();
+
+// ---------- 視点（目の位置）----------
+const eye = new THREE.Vector3(0, 0, 3);    // 現在値
+const goal = new THREE.Vector3(0, 0, 3);   // 目標値
+
+function applyOffAxis() {
+  const near = 0.05, far = 40;
+  const ez = Math.max(eye.z, 0.4);
+  const k = near / ez;
+  cam.position.copy(eye); cam.position.z = ez; cam.quaternion.identity();
+  cam.updateMatrixWorld();
+  cam.projectionMatrix.makePerspective((-HW - eye.x)*k, (HW - eye.x)*k, (HH - eye.y)*k, (-HH - eye.y)*k, near, far);
+  cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+}
+
+// マウス（カメラ未使用時）
+let tracking = false;
+addEventListener('pointermove', e => {
+  if (tracking) return;
+  goal.x = (e.clientX / innerWidth - 0.5) * 2 * HW;
+  goal.y = -(e.clientY / innerHeight - 0.5) * 2 * HH;
+});
+addEventListener('wheel', e => { if (!tracking) goal.z = THREE.MathUtils.clamp(goal.z + e.deltaY * 0.003, 1, 6); });
+
+// ---------- 顔トラッキング ----------
+const video = $('cam'), dot = $('dot'), dctx = dot.getContext('2d');
+let detector = null, center = {x: 0.5, y: 0.5, d: 0.12}, last = null;
+const GAIN = 3.2;      // 顔の動き → 視点移動の倍率
+const BASE_Z = 3;      // 基準距離
+
+$('start').onclick = async () => {
+  try {
+    status('モデルを読み込み中...');
+    const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const files = await vision.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const make = delegate => vision.FaceDetector.createFromOptions(files, {
+      baseOptions: {modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite', delegate},
+      runningMode: 'VIDEO', minDetectionConfidence: 0.5
+    });
+    // iPhone の Safari では GPU が使えないことがあるので CPU に切り替える
+    try { detector = await make('GPU'); } catch { detector = await make('CPU'); }
+    status('カメラの許可を待っています...');
+    video.srcObject = await navigator.mediaDevices.getUserMedia({video: {width: 640, height: 480, facingMode: 'user'}, audio: false});
+    await video.play();
+    video.classList.remove('hide'); dot.classList.remove('hide');
+    dot.width = 180; dot.height = 135;
+    tracking = true; $('start').disabled = true; $('panel').classList.add('mini');
+    status('トラッキング中。画面の正面に座って「中心を合わせる」を押してください');
+  } catch (err) {
+    console.error(err);
+    status('開始できませんでした: ' + (err.message || err) + '（iPhone は https のページでしか動きません。設定 > Safari > カメラ も確認してください）');
+  }
+};
+$('calib').onclick = () => { if (last) center = {...last}; };
+$('toggle').onclick = () => { video.classList.toggle('hide'); dot.classList.toggle('hide'); };
+
+let lastVideoTime = -1;
+function track() {
+  if (!detector || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = detector.detectForVideo(video, performance.now());
+  dctx.clearRect(0, 0, dot.width, dot.height);
+  const f = res.detections[0];
+  if (!f) { status('顔が見つかりません'); return; }
+  // keypoints: 0=右目, 1=左目（正規化座標）
+  const [r, l] = f.keypoints;
+  const cx = (r.x + l.x) / 2, cy = (r.y + l.y) / 2;
+  const d = Math.hypot(r.x - l.x, r.y - l.y);
+  last = {x: cx, y: cy, d};
+  // 映像は鏡像ではないので、本人が右へ動くと x は小さくなる
+  goal.x = (center.x - cx) * 2 * HW * GAIN;
+  goal.y = (center.y - cy) * 2 * HH * GAIN;
+  goal.z = THREE.MathUtils.clamp(BASE_Z * center.d / d, 0.8, 8);
+  // プレビュー上に目の位置
+  dctx.fillStyle = '#ff4f6d';
+  for (const p of [r, l]) { dctx.beginPath(); dctx.arc((1 - p.x) * dot.width, p.y * dot.height, 4, 0, 7); dctx.fill(); }
+}
+
+// ---------- ループ ----------
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = clock.getDelta();
+  if (tracking) track();
+  eye.lerp(goal, 1 - Math.pow(0.0005, dt));   // なめらかに追従
+  for (const s of spinners) { s.rotation.x += dt * 0.4; s.rotation.y += dt * 0.6; }
+  applyOffAxis();
+  renderer.render(scene, cam);
+});
+</script>
+</body>
+</html>
